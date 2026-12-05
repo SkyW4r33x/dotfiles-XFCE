@@ -11,7 +11,7 @@ if [ -n "$interface" ]; then
         awk 'NR == 1 { sub(/\/.*/, "", $4); print $4 }')
 fi
 
-printf '<icon>network-wired-symbolic</icon>'
+printf '<icon>network-vpn-symbolic</icon>'
 if [ -z "$ip" ]; then
     printf '<txt>Sin IP local</txt>'
 elif command -v xclip >/dev/null 2>&1; then

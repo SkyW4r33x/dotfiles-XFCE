@@ -163,7 +163,7 @@ class CombinedInstaller:
         self.packages = [
             'xclip', 'zsh', 'lsd', 'bat', 'terminator', 'kitty',
             'keepassxc', 'flameshot', 'jp2a', 'nautilus', 'fzf', 'iproute2',
-            'xfce4-genmon-plugin', 'python3-colorama', 'libglib2.0-bin',
+            'xfce4-genmon-plugin', 'fonts-cantarell', 'python3-colorama', 'libglib2.0-bin',
         ]
         self.max_length = max(len(pkg) for pkg in self.packages)
         self.state_length = 20
@@ -403,9 +403,10 @@ class CombinedInstaller:
     def configure_genmon(self, plugin_id, script, modern_genmon, settings):
         channel = 'xfce4-panel'
         command = shlex.quote(script)
+        font = 'Cantarell Bold 11'
         if not modern_genmon:
             rc_file = Path(self.config_dir, 'xfce4', 'panel', f'genmon-{plugin_id}.rc')
-            values = {'Command': command, 'UseLabel': '0', 'UpdatePeriod': '5000'}
+            values = {'Command': command, 'UseLabel': '0', 'UpdatePeriod': '5000', 'Font': font}
             if rc_file.is_file():
                 lines = rc_file.read_text(encoding='utf-8').splitlines()
                 previous_values = dict(line.split('=', 1) for line in lines if '=' in line)
@@ -413,7 +414,7 @@ class CombinedInstaller:
                     return True
                 lines = [line for line in lines if line.partition('=')[0] not in values]
             else:
-                lines = ['Text=', 'Font=Cantarell Ultra-Bold 10']
+                lines = ['Text=']
             lines.extend(f'{key}={value}' for key, value in values.items())
             rc_file.parent.mkdir(parents=True, exist_ok=True)
             self.backup_local_path(rc_file)
@@ -424,9 +425,7 @@ class CombinedInstaller:
 
         base = f'/plugins/plugin-{plugin_id}'
         values = [('command', 'string', command), ('use-label', 'bool', 'false'),
-                  ('update-period', 'int', '5000')]
-        if f'{base}/font' not in settings:
-            values.append(('font', 'string', 'Cantarell Ultra-Bold 10'))
+                  ('update-period', 'int', '5000'), ('font', 'string', font)]
         for name, value_type, value in values:
             prop = f'{base}/{name}'
             if settings.get(prop) == value:
@@ -523,7 +522,7 @@ class CombinedInstaller:
                 plugins[int(match[1])] = value
 
         scripts = {os.path.join(self.config_dir, 'bin', name): None
-                   for name in ('vpnip.sh', 'target.sh', 'ethernet.sh')}
+                   for name in ('target.sh', 'vpnip.sh', 'ethernet.sh')}
         for script in scripts:
             if not os.access(script, os.X_OK):
                 print(f"{KaliStyle.ERROR} Panel script is missing or not executable: {script}")
@@ -569,23 +568,35 @@ class CombinedInstaller:
             if not self.configure_genmon(plugin_id, script, modern_genmon, settings):
                 return False
 
-        vpn_id, target_id, _ = scripts.values()
-        network_ids = (vpn_id, target_id)
+        monitor_ids = tuple(scripts.values())
         cpu_ids = [plugin_id for plugin_id in panel_ids if plugins.get(plugin_id) == 'cpugraph']
-        cpu_slot = cpu_ids[0] if cpu_ids else None
-        removed_ids = obsolete_ids.union(cpu_ids, network_ids if cpu_ids else ())
-        append_ids = [plugin_id for plugin_id in scripts.values()
-                      if plugin_id not in panel_ids and (not cpu_ids or plugin_id not in network_ids)]
+        if cpu_ids:
+            anchor = cpu_ids[0]
+        else:
+            # Target and VPN already mark the former CPU Graph position after an upgrade.
+            target_id, vpn_id, _ = monitor_ids
+            previous_panel = next(
+                (ids for ids in layouts.values() if target_id in ids or vpn_id in ids),
+                panel_ids,
+            )
+            system_plugins = ('systray', 'notification-plugin', 'clock')
+            anchor = next(
+                (plugin_id for plugin_id in previous_panel
+                 if plugin_id in monitor_ids or plugins.get(plugin_id) in system_plugins),
+                None,
+            )
+
+        removed_ids = obsolete_ids.union(cpu_ids, monitor_ids)
         main_panel = next(iter(layouts))
         for prop, ids in layouts.items():
             new_ids = []
             for plugin_id in ids:
-                if plugin_id == cpu_slot:
-                    new_ids.extend(network_ids)
-                elif plugin_id not in removed_ids:
+                if plugin_id == anchor:
+                    new_ids.extend(monitor_ids)
+                if plugin_id not in removed_ids:
                     new_ids.append(plugin_id)
-            if prop == main_panel:
-                new_ids.extend(append_ids)
+            if anchor is None and prop == main_panel:
+                new_ids.extend(monitor_ids)
             if new_ids == ids:
                 continue
 

@@ -107,11 +107,12 @@ against the dark background.
 
 ### XFCE Panel Plugins
 - **Generic Monitor (Genmon) Plugins**: Execute dynamic scripts (`target.sh`, `vpnip.sh`, `ethernet.sh`) for real-time network information.
-- VPN IP and Target take the place of CPU Graph. Local IP stays in its existing
-  position or is added to the main panel.
+- Target, VPN IP, and Local IP appear together in that order. They take the
+  place of CPU Graph or sit before the system tray on panels without CPU Graph.
 - **Extras**:
   - Clickable IP displays for quick clipboard copying
-  - Absolute script paths, labels disabled, and a 5-second update interval on all three monitors
+  - Cantarell Bold 11, absolute script paths, disabled labels, and a 5-second
+    update interval on all three monitors
   
   ![Genmon Plugins](https://i.imgur.com/TCggpWJ.gif)
 
