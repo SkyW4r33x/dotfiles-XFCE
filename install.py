@@ -400,18 +400,46 @@ class CombinedInstaller:
             logging.error(f"Error adding function: {str(e)}")
             return False
 
-    def add_genmon_to_panel(self, plugin_id, script):
-        rc_dir = os.path.join(self.config_dir, 'xfce4', 'panel')
-        os.makedirs(rc_dir, exist_ok=True)
-        rc_file = os.path.join(rc_dir, f'genmon-{plugin_id}.rc')
-        self.backup_local_path(rc_file)
-        self.actions_taken.append({'type': 'file_copy', 'dest': rc_file})
-        with open(rc_file, 'x', encoding='utf-8') as config:
-            config.write(
-                f'Command={shlex.quote(script)}\nUpdatePeriod=250\nText=\n'
-                'UseLabel=0\nFont=Cantarell Ultra-Bold 10\n'
-            )
-        return self.add_panel_plugin(plugin_id, 'genmon')
+    def configure_genmon(self, plugin_id, script, modern_genmon, settings):
+        channel = 'xfce4-panel'
+        command = shlex.quote(script)
+        if not modern_genmon:
+            rc_file = Path(self.config_dir, 'xfce4', 'panel', f'genmon-{plugin_id}.rc')
+            values = {'Command': command, 'UseLabel': '0', 'UpdatePeriod': '5000'}
+            if rc_file.is_file():
+                lines = rc_file.read_text(encoding='utf-8').splitlines()
+                previous_values = dict(line.split('=', 1) for line in lines if '=' in line)
+                if all(previous_values.get(key) == value for key, value in values.items()):
+                    return True
+                lines = [line for line in lines if line.partition('=')[0] not in values]
+            else:
+                lines = ['Text=', 'Font=Cantarell Ultra-Bold 10']
+            lines.extend(f'{key}={value}' for key, value in values.items())
+            rc_file.parent.mkdir(parents=True, exist_ok=True)
+            self.backup_local_path(rc_file)
+            self.actions_taken.append({'type': 'file_copy', 'dest': rc_file})
+            with rc_file.open('x', encoding='utf-8') as config:
+                config.write('\n'.join(lines) + '\n')
+            return True
+
+        base = f'/plugins/plugin-{plugin_id}'
+        values = [('command', 'string', command), ('use-label', 'bool', 'false'),
+                  ('update-period', 'int', '5000')]
+        if f'{base}/font' not in settings:
+            values.append(('font', 'string', 'Cantarell Ultra-Bold 10'))
+        for name, value_type, value in values:
+            prop = f'{base}/{name}'
+            if settings.get(prop) == value:
+                continue
+            if not self.set_xfconf_property(channel, prop, value_type, value):
+                return False
+            restore = ['xfconf-query', '-c', channel, '-p', prop]
+            if prop in settings:
+                restore += ['--create', '-t', value_type, '-s', settings[prop]]
+            else:
+                restore.append('--reset')
+            self.actions_taken.append({'type': 'xfconf_command', 'command': restore})
+        return True
 
     def add_panel_plugin(self, plugin_id, name):
         channel = 'xfce4-panel'
@@ -425,7 +453,37 @@ class CombinedInstaller:
         return True
 
     def add_plugins_to_panel(self):
-        print(f"\n{KaliStyle.INFO} Adding plugins to XFCE panel...")
+        print(f"\n{KaliStyle.INFO} Configuring XFCE panel monitors...")
+        success, version = self.run_command(['dpkg-query', '-W', '-f=${Version}', 'xfce4-genmon-plugin'])
+        if not success or not version.strip():
+            return False
+        version = version.strip().split(':', 1)[-1]
+        modern_genmon = subprocess.run(['dpkg', '--compare-versions', version, 'ge', '4.2.0']).returncode == 0
+
+        # Genmon saves its live settings when the panel quits.
+        if not self.run_command(['xfce4-panel', '--quit'])[0]:
+            return False
+        checkpoint = len(self.actions_taken)
+        configured = False
+        try:
+            if self.wait_for_panel(False):
+                configured = self.configure_panel_monitors(modern_genmon)
+        finally:
+            if not configured:
+                self.rollback(checkpoint)
+            subprocess.Popen(['xfce4-panel'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            running = self.wait_for_panel(True)
+
+        if configured and not running:
+            self.rollback(checkpoint)
+            subprocess.Popen(['xfce4-panel'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.wait_for_panel(True)
+            return False
+        if configured and running:
+            print(f"{KaliStyle.SUCCESS} Panel monitors configured.")
+        return configured and running
+
+    def configure_panel_monitors(self, modern_genmon):
         channel = 'xfce4-panel'
         query = ['xfconf-query', '-c', channel]
         success, output = self.run_command(query + ['-p', '/panels'])
@@ -433,78 +491,118 @@ class CombinedInstaller:
         if not success or not panels:
             print(f"{KaliStyle.ERROR} Could not find an active XFCE panel.")
             return False
-        prop = f'/panels/panel-{panels[0]}/plugin-ids'
-        success, output = self.run_command(query + ['-p', prop])
+        success, output = self.run_command(query + ['-p', '/panels', '-l'])
         if not success:
             return False
-        panel_ids = [int(line) for line in output.splitlines() if line.strip().isdigit()]
+        panel_properties = set(output.splitlines())
+        layouts = {}
+        for panel in panels:
+            prop = f'/panels/panel-{panel}/plugin-ids'
+            output = ''
+            if prop in panel_properties:
+                success, output = self.run_command(query + ['-p', prop])
+                if not success:
+                    return False
+            layouts[prop] = [int(line) for line in output.splitlines() if line.strip().isdigit()]
+        panel_ids = [plugin_id for ids in layouts.values() for plugin_id in ids]
 
         success, output = self.run_command(query + ['-p', '/plugins', '-l', '-v'])
         if not success:
             return False
         plugins = {}
+        settings = {}
         for line in output.splitlines():
             parts = line.split(maxsplit=1)
-            match = re.fullmatch(r'/plugins/plugin-(\d+)', parts[0]) if len(parts) == 2 else None
+            if not parts:
+                continue
+            path = parts[0]
+            value = parts[1] if len(parts) == 2 else ''
+            settings[path] = value
+            match = re.fullmatch(r'/plugins/plugin-(\d+)', path)
             if match:
-                plugins[int(match[1])] = parts[1].strip()
+                plugins[int(match[1])] = value
 
-        rc_dir = Path(self.config_dir, 'xfce4', 'panel')
-        existing_commands = set()
-        for plugin_id in panel_ids:
-            rc_file = rc_dir / f'genmon-{plugin_id}.rc'
-            if plugins.get(plugin_id) == 'genmon' and rc_file.is_file():
-                existing_commands.update(
-                    line.removeprefix('Command=')
-                    for line in rc_file.read_text(encoding='utf-8').splitlines()
-                    if line.startswith('Command=')
-                )
-
-        next_id = max([0, *plugins, *panel_ids]) + 1
-        new_ids = []
-        for name in ('target.sh', 'vpnip.sh', 'ethernet.sh'):
-            script = os.path.join(self.config_dir, 'bin', name)
+        scripts = {os.path.join(self.config_dir, 'bin', name): None
+                   for name in ('vpnip.sh', 'target.sh', 'ethernet.sh')}
+        for script in scripts:
             if not os.access(script, os.X_OK):
                 print(f"{KaliStyle.ERROR} Panel script is missing or not executable: {script}")
                 return False
-            if script in existing_commands or shlex.quote(script) in existing_commands:
+
+        rc_dir = Path(self.config_dir, 'xfce4', 'panel')
+        obsolete_ids = set()
+        kali_command = '/usr/share/kali-themes/xfce4-panel-genmon-vpnip.sh'
+        for plugin_id in panel_ids:
+            if plugins.get(plugin_id) != 'genmon':
                 continue
-            if new_ids:
-                if not self.add_panel_plugin(next_id, 'separator'):
+            try:
+                args = shlex.split(settings.get(f'/plugins/plugin-{plugin_id}/command', ''))
+            except ValueError:
+                args = []
+            rc_file = rc_dir / f'genmon-{plugin_id}.rc'
+            usable_command = args and (args[0] in scripts or args[0] == kali_command or shutil.which(args[0]))
+            if rc_file.is_file() and (not modern_genmon or not usable_command):
+                legacy_command = next((line.removeprefix('Command=')
+                                       for line in rc_file.read_text(encoding='utf-8').splitlines()
+                                       if line.startswith('Command=')), '')
+                try:
+                    args = shlex.split(legacy_command) or args
+                except ValueError:
+                    pass
+            if args and args[0] == kali_command:
+                obsolete_ids.add(plugin_id)
+            elif len(args) == 1 and args[0] in scripts:
+                script = args[0]
+                if scripts[script] is None:
+                    scripts[script] = plugin_id
+                else:
+                    obsolete_ids.add(plugin_id)
+
+        next_id = max([0, *plugins, *panel_ids]) + 1
+        for script, plugin_id in scripts.items():
+            if plugin_id is None:
+                plugin_id = next_id
+                if not self.add_panel_plugin(plugin_id, 'genmon'):
                     return False
-                if not self.set_xfconf_property(channel, f'/plugins/plugin-{next_id}/style', 'uint', '0'):
-                    return False
-                new_ids.append(next_id)
+                scripts[script] = plugin_id
                 next_id += 1
-            if not self.add_genmon_to_panel(next_id, script):
+            if not self.configure_genmon(plugin_id, script, modern_genmon, settings):
                 return False
-            new_ids.append(next_id)
-            next_id += 1
 
-        if not new_ids:
-            print(f"{KaliStyle.INFO} Panel monitors are already configured.")
-            return True
+        vpn_id, target_id, _ = scripts.values()
+        network_ids = (vpn_id, target_id)
+        cpu_ids = [plugin_id for plugin_id in panel_ids if plugins.get(plugin_id) == 'cpugraph']
+        cpu_slot = cpu_ids[0] if cpu_ids else None
+        removed_ids = obsolete_ids.union(cpu_ids, network_ids if cpu_ids else ())
+        append_ids = [plugin_id for plugin_id in scripts.values()
+                      if plugin_id not in panel_ids and (not cpu_ids or plugin_id not in network_ids)]
+        main_panel = next(iter(layouts))
+        for prop, ids in layouts.items():
+            new_ids = []
+            for plugin_id in ids:
+                if plugin_id == cpu_slot:
+                    new_ids.extend(network_ids)
+                elif plugin_id not in removed_ids:
+                    new_ids.append(plugin_id)
+            if prop == main_panel:
+                new_ids.extend(append_ids)
+            if new_ids == ids:
+                continue
 
-        command = query + ['-p', prop, '--create', '--force-array']
-        original_values = [arg for plugin_id in panel_ids for arg in ('-t', 'int', '-s', str(plugin_id))]
-        new_values = [arg for plugin_id in new_ids for arg in ('-t', 'int', '-s', str(plugin_id))]
-        # A running panel saves its current plugin order when it quits.
-        if not self.run_command(['xfce4-panel', '--quit'])[0] or not self.wait_for_panel(False):
-            return False
+            command = query + ['-p', prop]
+            if not self.run_command(command + self.panel_order_args(new_ids))[0]:
+                return False
+            self.actions_taken.append({'type': 'xfconf_command', 'command': command + self.panel_order_args(ids)})
+        return True
 
-        restore = command + original_values
-        success, _ = self.run_command(restore + new_values)
-        if not success:
-            self.run_command(restore)
-        subprocess.Popen(['xfce4-panel'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if not self.wait_for_panel(True):
-            self.run_command(restore)
-            subprocess.Popen(['xfce4-panel'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            self.wait_for_panel(True)
-            return False
-        if success:
-            print(f"{KaliStyle.SUCCESS} Panel monitors added.")
-        return success
+    @staticmethod
+    def panel_order_args(plugin_ids):
+        if not plugin_ids:
+            return ['--reset']
+        args = ['--create', '--force-array']
+        for plugin_id in plugin_ids:
+            args.extend(('-t', 'int', '-s', str(plugin_id)))
+        return args
 
     def wait_for_panel(self, running):
         command = [
@@ -977,7 +1075,7 @@ X-XFCE-Autostart-enabled=true"""
         return True
 
     def configure_clock(self):
-        print(f"\n{KaliStyle.INFO} Configuring XFCE clock to LCD 12-hour format...")
+        print(f"\n{KaliStyle.INFO} Configuring the XFCE clock...")
         try:
             success, output = self.run_command(['xfconf-query', '-c', 'xfce4-panel', '-p', '/plugins', '-l', '-v'])
             if not success:
@@ -1000,7 +1098,7 @@ X-XFCE-Autostart-enabled=true"""
             properties = (
                 ('mode', 'uint', '4'),
                 ('show-military', 'bool', 'false'),
-                ('show-meridiem', 'bool', 'true'),
+                ('show-meridiem', 'bool', 'false'),
                 ('show-seconds', 'bool', 'false'),
             )
             for name, value_type, value in properties:
@@ -1008,7 +1106,7 @@ X-XFCE-Autostart-enabled=true"""
                 if not self.set_xfconf_property('xfce4-panel', prop, value_type, value):
                     return False
 
-            print(f"{KaliStyle.SUCCESS} Clock configured to LCD 12-hour format")
+            print(f"{KaliStyle.SUCCESS} Clock configured to LCD 12-hour format without AM/PM")
             return True
         except Exception as e:
             print(f"{KaliStyle.ERROR} Error configuring clock: {str(e)}")
@@ -1078,10 +1176,10 @@ X-XFCE-Autostart-enabled=true"""
         print(f"  • If shortcuts don't work immediately, log out/in or run 'xfce4-panel --restart'")
         print(f"\n\t\t\t{KaliStyle.RED}{KaliStyle.BOLD}H4PPY H4CK1NG!{KaliStyle.RESET}")
 
-    def rollback(self):
+    def rollback(self, checkpoint=0):
         print(f"{KaliStyle.WARNING} Rolling back changes...")
         failures = []
-        for action in reversed(self.actions_taken):
+        for action in reversed(self.actions_taken[checkpoint:]):
             try:
                 kind = action['type']
                 if kind in ('file_copy', 'file_create', 'dir_copy'):
@@ -1118,7 +1216,7 @@ X-XFCE-Autostart-enabled=true"""
                 failures.append(action)
                 print(f"{KaliStyle.WARNING} Rollback error: {e}")
                 logging.error("Rollback error: %s", e)
-        self.actions_taken = list(reversed(failures))
+        self.actions_taken[checkpoint:] = reversed(failures)
         if failures:
             print(f"{KaliStyle.WARNING} Rollback completed with {len(failures)} error(s)")
         else:

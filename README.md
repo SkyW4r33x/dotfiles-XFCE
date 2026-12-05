@@ -59,6 +59,9 @@ The installer requests `sudo` for system packages and settings. It keeps
 backups next to replaced user files. Kali's browser background is applied
 when the Kali browser assets are present.
 
+To apply the current panel configuration to an existing installation, run
+`git pull` and then `python3 install.py` from the repository in your XFCE session.
+
 ## ⚙️ Recent Updates
 
 ### Installer and Compatibility
@@ -90,7 +93,7 @@ against the dark background.
   - `dockerClean`: New presentation style
 - **XFCE Panel Customizations**:
   - Dark background (#0E0F12, 0.95 alpha)
-  - LCD-style 12-hour clock
+  - LCD-style 12-hour clock without AM/PM
   - Miniature workspace view with 2 rows
   - Custom menu logo
 
@@ -104,9 +107,11 @@ against the dark background.
 
 ### XFCE Panel Plugins
 - **Generic Monitor (Genmon) Plugins**: Execute dynamic scripts (`target.sh`, `vpnip.sh`, `ethernet.sh`) for real-time network information.
+- VPN IP and Target take the place of CPU Graph. Local IP stays in its existing
+  position or is added to the main panel.
 - **Extras**:
   - Clickable IP displays for quick clipboard copying
-  - Configurable update intervals (0.25s)
+  - Absolute script paths, labels disabled, and a 5-second update interval on all three monitors
   
   ![Genmon Plugins](https://i.imgur.com/TCggpWJ.gif)
 
