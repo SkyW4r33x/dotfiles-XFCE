@@ -109,6 +109,7 @@ against the dark background.
 - **Generic Monitor (Genmon) Plugins**: Execute dynamic scripts (`target.sh`, `vpnip.sh`, `ethernet.sh`) for real-time network information.
 - Target, VPN IP, and Local IP appear together in that order. They take the
   place of CPU Graph or sit before the system tray on panels without CPU Graph.
+- Two fixed-width transparent separators leave a gap between the monitors.
 - **Extras**:
   - Clickable IP displays for quick clipboard copying
   - Cantarell Bold 11, absolute script paths, disabled labels, and a 5-second

@@ -401,7 +401,6 @@ class CombinedInstaller:
             return False
 
     def configure_genmon(self, plugin_id, script, modern_genmon, settings):
-        channel = 'xfce4-panel'
         command = shlex.quote(script)
         font = 'Cantarell Bold 11'
         if not modern_genmon:
@@ -423,9 +422,13 @@ class CombinedInstaller:
                 config.write('\n'.join(lines) + '\n')
             return True
 
-        base = f'/plugins/plugin-{plugin_id}'
         values = [('command', 'string', command), ('use-label', 'bool', 'false'),
                   ('update-period', 'int', '5000'), ('font', 'string', font)]
+        return self.configure_panel_plugin(plugin_id, values, settings)
+
+    def configure_panel_plugin(self, plugin_id, values, settings):
+        channel = 'xfce4-panel'
+        base = f'/plugins/plugin-{plugin_id}'
         for name, value_type, value in values:
             prop = f'{base}/{name}'
             if settings.get(prop) == value:
@@ -569,6 +572,10 @@ class CombinedInstaller:
                 return False
 
         monitor_ids = tuple(scripts.values())
+        separator_config = self.configure_monitor_separators(layouts, plugins, settings, monitor_ids, next_id)
+        if separator_config is None:
+            return False
+        monitor_group, separator_ids = separator_config
         cpu_ids = [plugin_id for plugin_id in panel_ids if plugins.get(plugin_id) == 'cpugraph']
         if cpu_ids:
             anchor = cpu_ids[0]
@@ -586,17 +593,17 @@ class CombinedInstaller:
                 None,
             )
 
-        removed_ids = obsolete_ids.union(cpu_ids, monitor_ids)
+        removed_ids = obsolete_ids.union(cpu_ids, monitor_ids, separator_ids)
         main_panel = next(iter(layouts))
         for prop, ids in layouts.items():
             new_ids = []
             for plugin_id in ids:
                 if plugin_id == anchor:
-                    new_ids.extend(monitor_ids)
+                    new_ids.extend(monitor_group)
                 if plugin_id not in removed_ids:
                     new_ids.append(plugin_id)
             if anchor is None and prop == main_panel:
-                new_ids.extend(monitor_ids)
+                new_ids.extend(monitor_group)
             if new_ids == ids:
                 continue
 
@@ -605,6 +612,37 @@ class CombinedInstaller:
                 return False
             self.actions_taken.append({'type': 'xfconf_command', 'command': command + self.panel_order_args(ids)})
         return True
+
+    def configure_monitor_separators(self, layouts, plugins, settings, monitor_ids, next_id):
+        marker = 'dotfiles-monitor-spacing'
+        managed_ids = {plugin_id for plugin_id, name in plugins.items()
+                       if name == 'separator'
+                       and settings.get(f'/plugins/plugin-{plugin_id}/{marker}') == 'true'}
+        gaps = tuple(zip(monitor_ids, monitor_ids[1:]))
+        existing = {}
+        for ids in layouts.values():
+            for left, separator_id, right in zip(ids, ids[1:], ids[2:]):
+                if (left, right) in gaps and plugins.get(separator_id) == 'separator':
+                    existing[left, right] = separator_id
+
+        spare_ids = sorted(managed_ids.difference(existing.values()), reverse=True)
+        group = [monitor_ids[0]]
+        values = [('style', 'uint', '0'), ('expand', 'bool', 'false'), (marker, 'bool', 'true')]
+        for gap in gaps:
+            separator_id = existing.get(gap)
+            if separator_id is None:
+                if spare_ids:
+                    separator_id = spare_ids.pop()
+                else:
+                    separator_id = next_id
+                    next_id += 1
+                    if not self.add_panel_plugin(separator_id, 'separator'):
+                        return None
+            if not self.configure_panel_plugin(separator_id, values, settings):
+                return None
+            managed_ids.add(separator_id)
+            group.extend((separator_id, gap[1]))
+        return group, managed_ids
 
     @staticmethod
     def panel_order_args(plugin_ids):
